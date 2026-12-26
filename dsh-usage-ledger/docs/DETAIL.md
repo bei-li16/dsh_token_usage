@@ -2,7 +2,9 @@
 
 ## Explore the dashboard
 
-Open **Usage statistics** in the sidebar. The top cards cover the lifetime of the ledger. Choose today, 7, 30 or 90 days to update the trend, model shares and tool distribution together. Today uses hourly buckets. Select a legend item to hide or show its line. The heatmap defaults to 52 weeks ending today.
+Open **Usage statistics** in the sidebar. The eight overview cards share a single row when space allows. As the panel narrows or values grow, the layout switches to four, two or one card per row to keep labels and values readable.
+
+Choose today, 7, 30 or 90 days to update the trend, model shares and tool distribution together. Today uses hourly buckets. Select a legend item to hide or show its line. The heatmap defaults to 52 weeks ending today.
 
 Expand the session list to search by name or ID and sort by usage or recent activity. Each row contains that session’s own lifetime usage. The tool list follows the selected date range and includes calls, failure rate and mean duration.
 
@@ -30,6 +32,8 @@ Select **Usage** in a conversation. The top totals include the conversation and 
 ## Storage and recovery
 
 SQLite retains 30 local days of request and tool detail by default, including today. Daily rollups, the session index and deduplication records persist. The first upgrade imports surviving SQLite anchors into compressed storage. Re-enabling the plugin reconciles gaps from persisted logs.
+
+On the first check of an older ledger, the plugin reconciles totals against permanent records and scans available session logs once for calls missed before earlier checkpoints. Figures may change during this pass. Later starts cross-check the indexes and recalculate on a mismatch. If the permanent records cannot account for existing usage, the plugin preserves the totals and logs a warning.
 
 With SQLite unavailable, KV retains totals and hourly charts fall back to days. Restore disk space or permissions and reload the plugin to synchronize. An upgrade with inaccessible legacy anchors preserves historical totals and reports ambiguous entries until the original database is available. If KV cannot open, writable SQLite can stage pending records for recovery.
 

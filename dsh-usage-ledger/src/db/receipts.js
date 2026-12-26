@@ -28,6 +28,22 @@ export function receiptId(type, f) {
   return `${type}:${f.id}`
 }
 
+// Stream one page at a time. A turn receipt is only a presence bit and
+// cannot reconstruct its day. Its counters must survive a rollup repair.
+export function* receiptContributions(kv) {
+  for (const [key, row] of kv.pages.entries()) {
+    for (const [id, fact] of Object.entries(decode(row.data))) {
+      if (id.startsWith('turn:') && fact === true) continue
+      const type = id.slice(0, id.indexOf(':'))
+      if ((type !== 'request' && type !== 'tool') || !fact?.sessionId || !fact.day
+        || pageKey(type, { ...fact, id: id.slice(type.length + 1) }) !== key) {
+        throw new Error('Invalid ledger receipt during rollup verification')
+      }
+      yield [type, fact]
+    }
+  }
+}
+
 function anchor(type, f) {
   if (type === 'turn') return true
   // Match SQL's permanent contribution fields. Detail-only attributes such as

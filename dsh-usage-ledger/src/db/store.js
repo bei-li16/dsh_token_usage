@@ -8,10 +8,10 @@ import {
 } from '../contract.js'
 import { openFactsBackend, resolveFactsDbPath, FAILURE_STATUSES } from './sqlite.js'
 import { openKvBackend, modelRefOf } from './kv.js'
-import { migrateReceipts, pruneDeferred, receiptId, receiptPages, retryWrite, writeFacts } from './receipts.js'
+import { migrateReceipts, pruneDeferred, receiptContributions, receiptId, receiptPages, retryWrite, writeFacts } from './receipts.js'
 import { createQueries } from './queries.js'
 
-export const STORE_VERSION = 8
+export const STORE_VERSION = 9
 const BATCH_SIZE = 128
 const TABLES = ['days', 'dayModel', 'dayKind', 'dayTool', 'sessions']
 const REQUEST_FIELDS = [
@@ -106,6 +106,79 @@ function equalFields(row, next, keys = Object.keys(next)) {
   return row && keys.every(key => row[key] === next[key])
 }
 
+// Warm opens only compare the resident indexes and SQLite's permanent counts.
+// A missed tool may be absent from *all* rollups, even when they agree.
+function rollupsDisagree(kv, anchorCount) {
+  let requests = 0, tokens = 0, calls = 0
+  for (const [, row] of kv.days.entries()) {
+    requests += row.requests
+    tokens += row.tokens
+    calls += row.toolCalls
+  }
+  if (anchorCount !== undefined && anchorCount !== requests + calls) return true
+  for (const [, row] of kv.sessions.entries()) {
+    requests -= row.requests
+    tokens -= row.tokens
+    calls -= row.toolCalls
+  }
+  if (requests || tokens || calls) return true
+  for (const table of [kv.dayModel, kv.dayKind, kv.dayTool]) {
+    const tools = table === kv.dayTool
+    const byDay = new Map()
+    for (const [, row] of table.entries()) {
+      if (!kv.days.get(row.day)) return true
+      const sum = byDay.get(row.day) ?? { count: 0, failures: 0, tokens: 0 }
+      sum.count += tools ? row.calls : row.requests
+      sum.failures += row.failures
+      sum.tokens += row.tokens ?? 0
+      byDay.set(row.day, sum)
+    }
+    for (const [day, row] of kv.days.entries()) {
+      const sum = byDay.get(day)
+      if ((sum?.count ?? 0) !== (tools ? row.toolCalls : row.requests)) return true
+      if ((sum?.failures ?? 0) !== (tools ? row.toolFailures : row.failures)) return true
+      if (!tools && (sum?.tokens ?? 0) !== row.tokens) return true
+    }
+  }
+  return false
+}
+
+// Pre-journal writers could persist just the subtraction half of an upsert.
+// Reuse the live accounting rules, but only replace fact-derived counters.
+// Never reduce history on the strength of an incomplete legacy anchor set.
+async function repairRows(kv, anchorCount) {
+  const totals = Object.fromEntries(TABLES.map(name => [name, new Map()]))
+  function edit(table, key, create) {
+    const rows = totals[table]
+    if (!rows.has(key)) rows.set(key, create(key))
+    return rows.get(key)
+  }
+  let count = 0
+  for (const [type, fact] of receiptContributions(kv)) {
+    contribute(type, fact, 1, edit)
+    if (++count % 512 === 0) await new Promise(resolve => setImmediate(resolve))
+  }
+  if (anchorCount !== undefined && count < anchorCount) return null
+  const rows = []
+  const fields = { days: DAY_FIELDS, dayModel: REQUEST_FIELDS, dayKind: KIND_FIELDS, dayTool: TOOL_FIELDS, sessions: SESSION_FIELDS }
+  for (const table of TABLES) {
+    const sums = totals[table]
+    for (const [key, old] of kv[table].entries()) {
+      const sum = sums.get(key)
+      for (const field of ['requests', 'tokens', 'calls', 'toolCalls']) {
+        if ((old[field] ?? 0) > (sum?.[field] ?? 0)) return null
+      }
+    }
+    for (const [key, sum] of sums) {
+      const old = kv[table].get(key)
+      const next = { ...(old ?? sum) }
+      for (const field of fields[table]) if (field !== 'turns') next[field] = sum[field]
+      if (!equalFields(old, next)) rows.push([table, key, next])
+    }
+  }
+  return rows
+}
+
 function planBatch(kv, sqlite, items, cutoff) {
   let ambiguousHistory = false
   const changes = new Map()
@@ -144,6 +217,11 @@ function planBatch(kv, sqlite, items, cutoff) {
         continue
       }
       if (f.status === 'running' && old.status !== 'running') continue
+      // A cold log can lack the route that the live session supplied.
+      if (type === 'request' && !f.provider && !f.model) {
+        f.provider = old.provider
+        f.model = old.model
+      }
       const fields = type === 'request' ? REQUEST_KEYS : TOOL_KEYS
       if (equalFields(old, f, fields)) {
         if (sqlite && !equalFields(sqlAnchor, f, fields)) {
@@ -237,7 +315,7 @@ export function createLedgerStore({ storageDomain, config, logger, waitForClose 
       invalidate(true)
     } else {
       if (sqlite && plan.facts.length) {
-        try { writeFacts(sqlite, plan.facts) } catch (error) { degrade(error) }
+        try { writeFacts(sqlite, plan.facts, cutoff()) } catch (error) { degrade(error) }
       }
       const pages = receiptPages(kv, cutoff())
       for (const [type, f] of plan.facts) pages.put(type, f, !sqlite)
@@ -258,6 +336,27 @@ export function createLedgerStore({ storageDomain, config, logger, waitForClose 
     pending = plan
     await retryWrite(() => kv.journal.put('pending', plan))
     await commit(plan)
+  }
+
+  async function verifyRollups() {
+    if (!kv.journal.get('seeded')?.done) return
+    const first = !kv.journal.get('rollup_audit')?.done
+    const anchorCount = sqlite?.rowCounts().anchorRows
+    if (!first && !rollupsDisagree(kv, anchorCount)) return
+    const rows = await repairRows(kv, anchorCount)
+    if (!rows) {
+      warn('Incomplete receipt coverage. Preserving existing rollups and checkpoints.')
+      return
+    }
+    if (rows.length) await save({ rows, facts: [] })
+    if (first) {
+      // An old checkpoint can also hide a fact missing from both backends.
+      // Requeue existing logs once, without clearing any data or live limits.
+      // Only a completed scan marks a session backfilled again.
+      const cursor = readCursor()
+      if (cursor.backfilledSessions.length) await setGlobal({ ...cursor, backfilledSessions: [] })
+      await retryWrite(() => kv.journal.put('rollup_audit', { done: true }))
+    }
   }
 
   const readyPromise = (async () => {
@@ -287,6 +386,7 @@ export function createLedgerStore({ storageDomain, config, logger, waitForClose 
         if (plan.facts.length || plan.rows.length) await save(plan)
         sqlite?.acknowledgeRollups(items)
       }
+      await verifyRollups()
     } catch (error) {
       kvError = sanitizeError(error)
       blockedCheckpoint = true

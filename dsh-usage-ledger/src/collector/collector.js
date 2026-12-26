@@ -159,6 +159,12 @@ export class LedgerCollector {
     }
     if (seq !== undefined) {
       if (seq <= state.high) return
+      // A missed notification must not be hidden by a later turn/end.
+      // Keep the last contiguous checkpoint until the log can fill the gap.
+      if (state.high !== undefined && seq > state.high + 1) {
+        state.gap = true
+        this.liveContiguous.delete(id)
+      }
       state.high = seq
     }
     if (state.pending) state.pending.push(event)
@@ -235,8 +241,8 @@ export class LedgerCollector {
     this.live.delete(id)
     this.liveContiguous.delete(id)
     this.onChange?.(id)
-    // A deferred session can close without ever emitting a live event.
-    if (!state && this.persistence) {
+    // Deferred sessions and interrupted live streams need a final log read.
+    if ((!state || state.gap) && this.persistence) {
       this.catchUp(sessionHeader(session)).catch((e) => this.reportError('close', e))
     }
   }
@@ -285,7 +291,7 @@ export class LedgerCollector {
     if (signal.aborted) return
     this.status.deferredSessions = this.status.deferredSessions.filter((sid) => sid !== id)
     if (!state && !this.live.has(id)) await this.store.markBackfilled([id])
-    if (state && this.live.get(id) === state) {
+    if (state && !state.gap && this.live.get(id) === state) {
       this.liveContiguous.add(id)
       if (!state.pending) await this.recordHigh(id, state.high)
     }
@@ -324,6 +330,7 @@ export class LedgerCollector {
             reachedEnd = true
             break outer
           }
+          if (maxSeq >= 0 && seq !== maxSeq + 1) throw new Error('Non-contiguous session log')
           maxSeq = Math.max(maxSeq, seq)
         }
         fold ??= makeFold(header, event.type)
@@ -429,7 +436,7 @@ export class LedgerCollector {
     if (result.maxSeq > after || (result.maxSeq === after && revision && revision !== previousRevision)) {
       await this.recordHigh(id, result.maxSeq, revision)
     }
-    if (state && this.live.get(id) === state && result.complete && live) {
+    if (state && !state.gap && this.live.get(id) === state && result.complete && live) {
       this.liveContiguous.add(id)
       if (!state.pending) await this.recordHigh(id, state.high)
     }

@@ -268,12 +268,25 @@ body[data-ds-dark-theme] :is(.ul-page,.ul-session){--ul-accent:var(--dsw-alias-b
 .ul-secTitle{display:flex;align-items:center;gap:7px;font-size:14px;line-height:1.4;font-weight:600;margin:0}
 .ul-chartCard,.ul-foldCard,.ul-band{min-width:0;border-radius:13px;border:1px solid var(--ul-border);background:var(--ul-surface)}
 .ul-chartCard{display:flex;flex-direction:column;gap:14px;padding:18px 20px;position:relative}
-.ul-band{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:1px;background:var(--ul-border);position:relative;isolation:isolate}
+.ul-band{display:grid;grid-template-columns:repeat(var(--ul-columns,4),minmax(0,1fr));gap:1px;background:var(--ul-border);position:relative;isolation:isolate}
 .ul-bandItem{position:relative;padding:15px 19px;min-width:0;background:var(--ul-surface)}
 .ul-bandItem:first-child{border-top-left-radius:12px}
 .ul-bandItem:last-child{border-bottom-right-radius:12px}
-.ul-bandItem:nth-child(4){border-top-right-radius:12px}
-.ul-bandItem:nth-child(5){border-bottom-left-radius:12px}
+.ul-summary{container-type:inline-size;--ul-pad:12px}
+.ul-summary .ul-bandItem{padding-inline:var(--ul-pad)}
+.ul-summary[data-cols="8"] .ul-bandItem:last-child,
+.ul-summary[data-cols="4"] .ul-bandItem:nth-child(4),
+.ul-summary[data-cols="2"] .ul-bandItem:nth-child(2),
+.ul-summary[data-cols="1"] .ul-bandItem:first-child{border-top-right-radius:12px}
+.ul-summary[data-cols="8"] .ul-bandItem:first-child,
+.ul-summary[data-cols="4"] .ul-bandItem:nth-last-child(4),
+.ul-summary[data-cols="2"] .ul-bandItem:nth-last-child(2),
+.ul-summary[data-cols="1"] .ul-bandItem:last-child{border-bottom-left-radius:12px}
+/* Intrinsic widths stay independent of the chosen column count. Only wrap
+   text when even a full-width cell is too small for the value. */
+.ul-summary :is(.ul-cardLabel,.ul-cardValue){width:max-content;max-width:calc(100cqi - 2 * var(--ul-pad));overflow-wrap:anywhere}
+.ul-summary .ul-cardLabel svg{flex:none}
+.ul-summary .ul-cardValue .ul-value{display:inline-block;margin:0;padding:0;white-space:normal;overflow-wrap:anywhere}
 .ul-cardLabel{display:flex;align-items:center;gap:7px;font-size:12px;color:var(--ul-muted)}
 .ul-cardLabel svg{width:15px;height:15px;color:var(--ul-accent)}
 .ul-cardValue{font-size:24px;font-weight:600;line-height:1.35;margin-top:5px;letter-spacing:-.5px}
@@ -307,6 +320,8 @@ body[data-ds-dark-theme] :is(.ul-page,.ul-session){--ul-accent:var(--dsw-alias-b
 .ul-tip{position:absolute;z-index:12;pointer-events:none;width:max-content;min-width:min(130px,100%);max-width:min(290px,100%);padding:10px 12px;border-radius:9px;background:var(--dsw-alias-bg-layer-2,var(--ul-surface));border:1px solid var(--ul-border);box-shadow:0 5px 20px #0002;font-size:12px;line-height:1.55;color:var(--ul-fg);overflow-wrap:anywhere}
 .ul-bandItem .ul-tip{max-width:min(290px,82cqi);left:0;top:calc(100% - 5px)}
 .ul-bandItem:nth-child(even) .ul-tip{left:auto;right:0}
+.ul-summary .ul-tip{max-width:min(290px,200%,100cqi)}
+.ul-summary .ul-tipRow strong{white-space:normal;overflow-wrap:anywhere}
 .ul-tipRow{display:flex;align-items:center;gap:7px;color:var(--ul-muted)}
 .ul-tipRow strong{margin-left:auto;white-space:nowrap;color:var(--ul-fg);font-weight:500}
 .ul-tipTitle{font-weight:600}
@@ -388,12 +403,12 @@ body[data-ds-dark-theme] :is(.ul-page,.ul-session){--ul-accent:var(--dsw-alias-b
 }
 @container (max-width:640px){
   .ul-panel,.ul-svPage{padding:16px 12px 24px;gap:12px}
-  .ul-band,.ul-session .ul-band{grid-template-columns:repeat(2,minmax(0,1fr))}
-  .ul-band .ul-bandItem:nth-child(n){border-radius:0}
-  .ul-band .ul-bandItem:first-child{border-top-left-radius:12px}
-  .ul-band .ul-bandItem:nth-child(2){border-top-right-radius:12px}
-  .ul-band .ul-bandItem:nth-last-child(2){border-bottom-left-radius:12px}
-  .ul-band .ul-bandItem:last-child{border-bottom-right-radius:12px}
+  .ul-session .ul-band{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .ul-session .ul-bandItem:nth-child(n){border-radius:0}
+  .ul-session .ul-bandItem:first-child{border-top-left-radius:12px}
+  .ul-session .ul-bandItem:nth-child(2){border-top-right-radius:12px}
+  .ul-session .ul-bandItem:nth-last-child(2){border-bottom-left-radius:12px}
+  .ul-session .ul-bandItem:last-child{border-bottom-right-radius:12px}
   .ul-usageList{grid-template-columns:1fr}
   .ul-seg .ul-segBtn{padding:4px 9px}
   .ul-cardValue,.ul-session .ul-cardValue{font-size:19px}
@@ -490,12 +505,39 @@ body[data-ds-dark-theme] :is(.ul-page,.ul-session){--ul-accent:var(--dsw-alias-b
             h('span', null, name), h('strong', null, detail)))) : null)
     }
 
+    function SummaryBand({ children }) {
+      const ref = React.useRef(null)
+      const [columns, setColumns] = React.useState(4)
+      React.useLayoutEffect(() => {
+        const band = ref.current
+        const text = [...band.querySelectorAll('.ul-cardLabel,.ul-cardValue')]
+        const fit = () => {
+          const width = band.clientWidth
+          if (!width) return
+          const gap = parseFloat(getComputedStyle(band).columnGap)
+          const padding = parseFloat(getComputedStyle(band.firstElementChild).paddingInlineStart)
+          const widest = Math.max(...text.map(el => el.getBoundingClientRect().width))
+          const cell = Math.max(120, Math.ceil(widest + padding * 2))
+          setColumns([8, 4, 2].find(n => n * cell + (n - 1) * gap <= width) ?? 1)
+        }
+        fit()
+        if (typeof ResizeObserver !== 'function') return undefined
+        // A locale, value or font change can alter the fit without a window resize.
+        const observer = new ResizeObserver(fit)
+        observer.observe(band)
+        for (const el of text) observer.observe(el)
+        return () => observer.disconnect()
+      }, [])
+      return h('div', { ref, className: 'ul-band ul-summary', 'data-cols': columns,
+        style: { '--ul-columns': columns } }, children)
+    }
+
     function SummaryCards({ state }) {
       const s = state.data
       const tokens = (value, label) => h(NumberValue, { value, label })
       return h('section', { 'aria-label': t('sumTitle') },
         h(ReadState, { state }),
-        s ? h('div', { className: 'ul-band' },
+        s ? h(SummaryBand, null,
           h(Metric, {
             label: t('totalTokens'), icon: 'tokens', value: tokens(s.tokens, t('totalTokens')),
             details: [[t('totalTokens'), fmtInt(s.tokens)], [t('inputTok'), fmtInt(s.inputTokens)],
