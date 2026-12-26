@@ -1,43 +1,8 @@
-/**
- * RequestFold — the single-session event→fact state machine (design notes).
- *
- * One fold instance replays ONE session's event log (live stream or backfill
- * pass) and upserts facts keyed by id, last-wins within the pass:
- *   - request facts:  `${sessionId}:${turn}:${step}:${attempt}` (attempt bumps
- *     on llm/retry-started) plus standalone `${sessionId}:compaction:${seq}`.
- *   - tool facts:     `${sessionId}:${callId}`.
- *   - turn markers:   one per turn/end (failed turns count too).
- *
- * The record state machine mirrors dsh-token-total's session-detail.ts:
- *   step/start opens → assistant/chunk enriches (stream usage, first token) →
- *   assistant/message closes (completed|interrupted) / assistant/attempt fails
- *   / turn/end interrupts whatever is still running.
- * Decode-window parity with the official sessionStats projection: the step's
- * FIRST token time is recorded once (earliest attempt survives an in-step
- * retry) and only an assembled assistant/message carrying top-level usage
- * closes the window (decodeMs = finishedAt − stepFirstToken, completed only).
- *
- * The session log is the ONLY source of truth: this module never writes to
- * the log, never throws, and ignores unknown event types (returns []).
- * Zero runtime dependencies; pure ESM.
+/** Fold one canonical session log into idempotent request, tool and turn facts.
+ * A live caller consumes immutable updates. Replay callers accumulate mutable
+ * records and normalize them once per batch, preserving in-flight step state.
  */
-
-import { normalizeRequestFact, normalizeToolFact, dayKey } from '../contract.js'
-
-// ── helpers mirrored from dsh-token-total session-detail.ts ────────────────
-
-/** Usage bucket extraction: accepts `{usage}` wrapper or a bare usage object. */
-function usageOf(x) {
-  const u = x?.usage ?? x
-  return {
-    inputTokens: Number(u?.inputTokens) || 0,
-    outputTokens: Number(u?.outputTokens) || 0,
-    cacheReadTokens: Number(u?.cacheReadTokens) || 0,
-    cacheWriteTokens: Number(u?.cacheWriteTokens) || 0,
-    reasoningTokens: Number(u?.reasoningTokens) || 0,
-    providerTotal: typeof u?.totalTokens === 'number' && Number.isFinite(u.totalTokens) ? u.totalTokens : null,
-  }
-}
+import { normalizeRequestFact, normalizeToolFact, dayKey, usageOf } from '../contract.js'
 
 /** Route extraction: message.source is authoritative per call, else request/context shapes. */
 function routeOf(x) {
@@ -51,8 +16,8 @@ function routeOf(x) {
 /** Whether one stream chunk carries the model's first output token (mirrors isTokenDelta). */
 function isTokenDelta(chunk) {
   switch (chunk?.type) {
-    case 'text-delta': case 'reasoning-delta': return chunk.text !== ''
-    case 'tool-call-delta': return chunk.argumentsDelta !== '' || chunk.name !== undefined
+    case 'text-delta': case 'reasoning-delta': return typeof chunk.text === 'string' && chunk.text !== ''
+    case 'tool-call-delta': return Boolean(chunk.argumentsDelta || chunk.name)
     default: return false
   }
 }
@@ -89,17 +54,18 @@ function chunkFirstTokenTime(data, fallback) {
 }
 
 /** Last usage chunk inside one compact stream (final report wins). */
-function streamUsage(stream) {
-  let usage
-  for (const r of Array.isArray(stream) ? stream : []) {
-    if (r?.type === 'chunk' && r?.chunk?.type === 'usage') usage = r.chunk.usage ?? r.chunk
+export function streamUsage(stream) {
+  if (!Array.isArray(stream)) return undefined
+  for (let i = stream.length - 1; i >= 0; i--) {
+    const record = stream[i]
+    if (record?.type === 'chunk' && record.chunk?.type === 'usage') return record.chunk.usage ?? record.chunk
   }
-  return usage
 }
 
 /** Provider-reported completion tokens, or null when unreported/invalid. */
 function usageOutputTokens(x) {
-  const value = (x?.usage ?? x)?.outputTokens
+  const u = x?.usage ?? x
+  const value = u?.outputTokens ?? u?.output_tokens ?? u?.completion_tokens
   return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null
 }
 
@@ -122,12 +88,8 @@ export class RequestFold {
     /** @type {Map<string, object>} every MUTABLE request record by fact id
      *  (the flush source; normalized copies are emitted, never stored) */
     this.requests = new Map()
-    /** @type {Map<string, number>} next attempt number per `${turn}:${step}` */
-    this.attempts = new Map()
-    /** @type {Map<string, number>} step first-token time, earliest attempt wins */
-    this.stepTokens = new Map()
-    /** @type {Set<string>} steps whose decode window is closed */
-    this.closedSteps = new Set()
+    this.lastSeq = -1
+    this.metaSeq = -1
     /** @type {Map<string, object>} tool facts by callId */
     this.tools = new Map()
     /** @type {object[]} turn markers, in event order */
@@ -143,13 +105,14 @@ export class RequestFold {
   }
 
   emitRequest(rec, out) {
+    rec.seq = this.lastSeq
     this.requests.set(rec.id, rec)
-    out.push({ type: 'request', fact: normalizeRequestFact(rec) })
+    out?.push({ type: 'request', fact: normalizeRequestFact(rec) })
   }
 
   emitTool(rec, out) {
-    const fact = normalizeToolFact(rec)
-    out.push({ type: 'tool', fact })
+    rec.seq = this.lastSeq
+    out?.push({ type: 'tool', fact: normalizeToolFact(rec) })
   }
 
   /**
@@ -157,17 +120,18 @@ export class RequestFold {
    * `{type:'request',fact}` / `{type:'tool',fact}` / `{type:'turn',marker}` /
    * `{type:'meta',meta}` — empty for unknown or evidence-free events.
    */
-  fold(ev) {
+  fold(ev, emit = true) {
+    const out = emit ? [] : null
+    if (!ev || typeof ev.type !== 'string') return out
+    if (Number.isSafeInteger(ev.seq) && ev.seq >= 0) this.lastSeq = ev.seq
     try {
-      return this.foldUnsafe(ev)
+      return this.foldUnsafe(ev, out)
     } catch {
-      return []
+      return out
     }
   }
 
-  foldUnsafe(ev) {
-    const out = []
-    if (!ev || typeof ev.type !== 'string') return out
+  foldUnsafe(ev, out) {
     const d = ev.data ?? {}
     const turn = Number.isFinite(d.turn) ? d.turn : 0
     const step = Number.isFinite(d.step) ? d.step : 0
@@ -176,16 +140,22 @@ export class RequestFold {
     switch (ev.type) {
       case 'request/context': {
         const r = routeOf(d)
-        this.route = { ...this.route, ...Object.fromEntries(Object.entries(r).filter(([, v]) => v !== '')) }
+        if (r.provider) this.route.provider = r.provider
+        if (r.model) this.route.model = r.model
+        for (const rec of this.byKey.values()) {
+          if (rec.status !== 'running') continue
+          if (r.provider) rec.provider = r.provider
+          if (r.model) rec.model = r.model
+        }
         return out
       }
       case 'request/header': {
         const e = d.header?.config?.reasoningEffort
-        if (typeof e === 'string' && e) {
-          this.effort = e
-          for (const rec of this.requests.values()) {
-            if (rec.status === 'running' && rec.effort !== e) {
-              rec.effort = e
+        if (d.header?.config && this.effort !== e) {
+          this.effort = typeof e === 'string' ? e : ''
+          for (const rec of this.byKey.values()) {
+            if (rec.status === 'running' && rec.effort !== this.effort) {
+              rec.effort = this.effort
               this.emitRequest(rec, out)
             }
           }
@@ -203,8 +173,8 @@ export class RequestFold {
           previous.finishedAt = ev.time
           this.emitRequest(previous, out)
         }
-        const attempt = (this.attempts.get(key) ?? -1) + 1
-        this.openRecord(key, turn, step, attempt, ev, d, out)
+        const attempt = previous ? previous.attempt + 1 : (Number.isSafeInteger(d.retry) ? d.retry : 0)
+        this.openRecord(key, turn, step, attempt, ev, d, out, previous?.stepFirst)
         return out
       }
       case 'assistant/chunk':
@@ -214,8 +184,10 @@ export class RequestFold {
       case 'assistant/attempt':
         return this.foldStreamEvidence(ev, d, key, turn, step, out, 'attempt')
       case 'turn/end': {
-        for (const rec of this.requests.values()) {
-          if (rec.turn === turn && rec.status === 'running' && rec.compaction !== true) {
+        for (const [stepKey, rec] of this.byKey) {
+          if (rec.turn !== turn) continue
+          this.byKey.delete(stepKey)
+          if (rec.status === 'running') {
             rec.status = 'interrupted'
             rec.finishedAt = ev.time
             this.emitRequest(rec, out)
@@ -226,7 +198,7 @@ export class RequestFold {
           seq: typeof ev.seq === 'number' && Number.isFinite(ev.seq) ? ev.seq : undefined,
         }
         this.turns.push(marker)
-        out.push({ type: 'turn', marker })
+        out?.push({ type: 'turn', marker })
         return out
       }
       case 'compaction/summary': {
@@ -259,8 +231,8 @@ export class RequestFold {
         return out
       }
       case 'tool/result': {
-        const callId = typeof d.message?.toolCallId === 'string' ? d.message.toolCallId : ''
-        if (callId === '') return out
+        const callId = d.message?.source?.callId ?? d.message?.toolCallId ?? d.callId
+        if (typeof callId !== 'string' || !callId) return out
         let rec = this.tools.get(callId)
         if (!rec) {
           rec = {
@@ -295,12 +267,12 @@ export class RequestFold {
   }
 
   /** Open one running request record (`${sessionId}:${turn}:${step}:${attempt}`). */
-  openRecord(key, turn, step, attempt, ev, d, out) {
+  openRecord(key, turn, step, attempt, ev, d, out, stepFirst) {
     const r = routeOf(d)
     const rec = {
       ...this.base(),
       id: `${this.sessionId}:${turn}:${step}:${attempt}`,
-      turn, step, attempt,
+      turn, step, attempt, stepFirst,
       time: ev.time, finishedAt: null,
       provider: r.provider || this.route.provider || '',
       model: r.model || this.route.model || '',
@@ -310,59 +282,53 @@ export class RequestFold {
       firstTokenMs: null, decodeMs: null, estimated: false,
     }
     this.byKey.set(key, rec)
-    this.attempts.set(key, attempt)
     this.emitRequest(rec, out)
     return rec
   }
 
-  /** Current record for a key, creating an implicit one when the opener was missed. */
-  ensureRecord(key, turn, step, ev, d, out) {
-    let rec = this.byKey.get(key)
-    if (!rec) rec = this.openRecord(key, turn, step, 0, ev, d, out)
-    return rec
-  }
-
-  /**
-   * Shared path for assistant/chunk, assistant/message and assistant/attempt:
-   * stream evidence updates the SAME fact id (upsert, never a second row).
-   */
+  /** A stream can contain thousands of deltas. After TTFT is known,
+   * only a changed route, usage report or settlement modifies the fact. */
   foldStreamEvidence(ev, d, key, turn, step, out, phase) {
+    const chunk = d.chunk?.chunk ?? d.chunk
     const isChunk = phase === 'chunk'
-    const before = out.length
-    const rec = this.ensureRecord(key, turn, step, ev, d, out)
-    // Per-call route authority: message.source wins over the session route.
-    const r = routeOf(d)
-    if (r.provider) rec.provider = r.provider
-    if (r.model) rec.model = r.model
-    // Usage: top-level on message/attempt wins; else the stream's last usage
-    // chunk; a legacy assistant/chunk carries usage inline.
-    let usage
-    if (phase === 'message') usage = d.usage ? usageOf(d.usage) : (streamUsage(d.stream) ? usageOf(streamUsage(d.stream)) : undefined)
-    else if (phase === 'attempt') usage = d.usage ? usageOf(d.usage) : (streamUsage(d.stream) ? usageOf(streamUsage(d.stream)) : undefined)
-    else usage = d.chunk?.type === 'usage' ? usageOf(d.chunk) : undefined
-    if (usage) Object.assign(rec, usage)
-    // First token opens this row's wait and the step's decode window; the
-    // earliest attempt keeps it across an in-step retry.
-    const tokenAt = streamFirstTokenTime(d.stream) ?? chunkFirstTokenTime(d, ev.time)
-    if (tokenAt !== undefined) {
-      if (!this.stepTokens.has(key)) this.stepTokens.set(key, tokenAt)
-      if (rec.firstTokenMs === null) rec.firstTokenMs = Math.max(0, tokenAt - rec.time)
+    const current = this.byKey.get(key)
+    const rec = current ?? this.openRecord(key, turn, step, 0, ev, d, null)
+    if (isChunk && rec.status !== 'running') return out
+    let changed = !current
+    const route = routeOf(d)
+    if (route.provider && route.provider !== rec.provider) {
+      rec.provider = route.provider
+      changed = true
+    }
+    if (route.model && route.model !== rec.model) {
+      rec.model = route.model
+      changed = true
+    }
+    const usage = isChunk
+      ? (chunk?.type === 'usage' ? chunk : undefined)
+      : (d.usage ?? streamUsage(d.stream))
+    if (usage) {
+      Object.assign(rec, usageOf(usage))
+      changed = true
+    }
+    if (rec.firstTokenMs === null) {
+      const tokenAt = streamFirstTokenTime(d.stream) ?? chunkFirstTokenTime(d, ev.time)
+      if (Number.isFinite(tokenAt)) {
+        rec.stepFirst ??= tokenAt
+        rec.firstTokenMs = Math.max(0, tokenAt - rec.time)
+        changed = true
+      }
     }
     if (isChunk) {
-      if (usage || tokenAt !== undefined) this.emitRequest(rec, out)
+      if (changed) this.emitRequest(rec, out)
       return out
     }
     rec.finishedAt = ev.time
-    if (phase === 'attempt') {
-      rec.status = 'failed'
-      // A failed call NEVER closes the step's decode window.
-    } else {
-      rec.status = d.interrupted === true ? 'interrupted' : 'completed'
-      const stepFirst = this.stepTokens.get(key)
-      if (rec.status === 'completed' && !this.closedSteps.has(key) && stepFirst !== undefined && usageOutputTokens(d.usage) !== null) {
-        this.closedSteps.add(key)
-        rec.decodeMs = Math.max(0, rec.finishedAt - stepFirst)
-      }
+    rec.status = phase === 'attempt' ? 'failed' : d.interrupted === true ? 'interrupted' : 'completed'
+    // The step's earliest token survives retries. DSH closes the decode
+    // window only on an assembled message with top-level completion usage.
+    if (rec.status === 'completed' && rec.stepFirst !== undefined && usageOutputTokens(d.usage) !== null) {
+      rec.decodeMs = Math.max(0, rec.finishedAt - rec.stepFirst)
     }
     this.emitRequest(rec, out)
     return out
@@ -373,28 +339,45 @@ export class RequestFold {
     const name = this.label || this.title
     if (!name || name === this.lastMetaName) return out
     this.lastMetaName = name
-    out.push({ type: 'meta', meta: { id: this.sessionId, parentId: this.parentId, kind: this.kind, name } })
+    this.metaSeq = this.lastSeq
+    out?.push({ type: 'meta', meta: { id: this.sessionId, parentId: this.parentId, kind: this.kind, name } })
     return out
   }
 
-  /**
-   * End-of-pass flush (backfill): every fact this fold deduped, exactly once.
-   * Live mode dispatches fold() outputs as they arrive instead.
-   *
-   * `dropRunning` (gap catch-up): still-running records span the replay
-   * boundary — the live pass owns them; drop them instead of emitting stale
-   * "interrupted" evidence that could overwrite newer live facts.
-   * @param {{dropRunning?: boolean}} [options]
-   */
-  flush({ dropRunning = false } = {}) {
-    const take = (records) => (dropRunning ? records.filter((r) => r.status !== 'running') : records)
-    return {
-      requests: take([...this.requests.values()]).map((r) => normalizeRequestFact(r)),
-      tools: take([...this.tools.values()]).map((t) => normalizeToolFact(t)),
-      turns: this.turns.slice(),
-      meta: this.lastMetaName
-        ? { id: this.sessionId, parentId: this.parentId, kind: this.kind, name: this.lastMetaName }
-        : null,
+  /** Modern live sessions can replay their committed in-memory prefix
+   * during reset. Retain only open work between these checkpoints. */
+  discardSettled() {
+    for (const [id, rec] of this.requests) {
+      if (rec.status !== 'running') this.requests.delete(id)
     }
+    for (const [id, rec] of this.tools) {
+      if (rec.status !== 'running') this.tools.delete(id)
+    }
+    this.turns.length = 0
+  }
+
+  /** Only publish changes above the committed high-water. The older
+   * prefix seeds the active attempt/route, first-token time and tool names.
+   * A batch drain frees settled rows, retaining all out-of-window openers. */
+  flush({ dropRunning = false, afterSeq = -1, drain = false } = {}) {
+    const requests = []
+    const tools = []
+    const include = (rec) => afterSeq < 0 || rec.seq > afterSeq
+    for (const [id, rec] of this.requests) {
+      if (dropRunning && rec.status === 'running') continue
+      if (include(rec)) requests.push(normalizeRequestFact(rec))
+      if (drain) this.requests.delete(id)
+    }
+    for (const [id, rec] of this.tools) {
+      if (dropRunning && rec.status === 'running') continue
+      if (include(rec)) tools.push(normalizeToolFact(rec))
+      if (drain) this.tools.delete(id)
+    }
+    const turns = afterSeq < 0 ? this.turns.slice() : this.turns.filter(include)
+    if (drain) this.turns.length = 0
+    const meta = this.lastMetaName && (afterSeq < 0 || this.metaSeq > afterSeq)
+      ? { id: this.sessionId, parentId: this.parentId, kind: this.kind, name: this.lastMetaName }
+      : null
+    return { requests, tools, turns, meta }
   }
 }

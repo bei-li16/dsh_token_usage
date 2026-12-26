@@ -1,0 +1,28 @@
+# Local dependencies, build and editor output
+node_modules/
+.cache/
+.tmp/
+coverage/
+dist/
+build/
+*.log
+*.tmp
+*.bak
+*.tsbuildinfo
+.DS_Store
+Thumbs.db
+
+# Local ledgers, benchmarks and reconciliation output
+*.db
+*.db-wal
+*.db-shm
+*.sqlite*
+*.cpuprofile
+*.heapprofile
+*.heapsnapshot
+/verify-report*.txt
+/compare-report*.txt
+/bench-*.json
+/test-results/
+/playwright-report/
+*.tgz

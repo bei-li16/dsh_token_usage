@@ -1,11 +1,5 @@
 /**
- * dsh-usage-ledger contract — THE single source of truth for every interface
- * between the four workstreams (db / collector / routes / client). Pure
- * dependency-free ESM: no Node, no DOM, no imports. Every host module may
- * import from here; the browser artifact (client.js) CANNOT import package
- * files at runtime, so it mirrors the wire shapes below in its own comments
- * — keep both sides in sync when a shape changes.
- *
+ * Shared host contracts and pure normalization helpers.
  * Conventions:
  * - Day keys are LOCAL calendar days "YYYY-MM-DD"; hour keys "YYYY-MM-DDTHH"
  *   (fixed width, plain string compare is chronological).
@@ -14,41 +8,42 @@
  *   already inside output for the providers that report it — never added).
  * - providerTotal is the provider-reported totalTokens when present (it may
  *   exceed the four-bucket sum on aggregate-counter providers); null else.
- *   Rollups never sum providerTotal; `tokens` always means computedTotal.
+ *   A total-only report supplies computedTotal without inventing a split.
  * - Cache hit rate: cacheRead / (input + cacheRead + cacheWrite) × 100 —
  *   the share of prompt-side tokens served from cache. Null when the
  *   denominator is 0.
  * - Decode throughput: Σ outputTokens / Σ decodeMs × 1000 (tok/s), only over
  *   completed rows that have a decode window.
  * - `estimated` marks values derived from character counts rather than
- *   provider usage. M1 collector writes estimated:false exclusively
- *   (provider usage or zeros); the flag exists so later milestones can mix
- *   estimates in without a schema change.
+ *   provider usage. The collector only writes provider counts.
  */
 
 // ── calendar keys ─────────────────────────────────────────────────────────
 
 /** Local calendar day key, e.g. "2026-08-02" (no UTC shift). */
 export function dayKey(ts) {
-  const d = new Date(ts)
-  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
+  return formatDay(new Date(ts))
+}
+
+function formatDay(d) {
+  return `${String(d.getFullYear()).padStart(4, '0')}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
 }
 
 /** Local calendar hour key, e.g. "2026-08-02T07". */
 export function hourKey(ts) {
   const d = new Date(ts)
-  return `${dayKey(ts)}T${String(d.getHours()).padStart(2, '0')}`
+  return `${formatDay(d)}T${String(d.getHours()).padStart(2, '0')}`
 }
 
 /** All local-calendar day keys in [from, to], inclusive. Invalid or reversed
  *  bounds yield an empty list. */
 export function daysInRange(from, to) {
   const out = []
-  const start = new Date(`${from}T00:00:00`)
-  const end = new Date(`${to}T00:00:00`)
-  if (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime()) || end < start) return out
+  const start = new Date(`${from}T12:00:00`)
+  const end = new Date(`${to}T12:00:00`)
+  if (formatDay(start) !== from || formatDay(end) !== to || end < start) return out
   for (let d = new Date(start); d <= end; d.setDate(d.getDate() + 1)) {
-    out.push(dayKey(d.getTime()))
+    out.push(formatDay(d))
   }
   return out
 }
@@ -60,9 +55,9 @@ export function todayKey(now = Date.now()) {
 
 /** Day key `days` before the given day key (local calendar arithmetic). */
 export function dayMinus(key, days) {
-  const d = new Date(`${key}T00:00:00`)
+  const d = new Date(`${key}T12:00:00`)
   d.setDate(d.getDate() - days)
-  return dayKey(d.getTime())
+  return formatDay(d)
 }
 
 // ── enums ─────────────────────────────────────────────────────────────────
@@ -106,11 +101,57 @@ export const TOOL_STATUSES = /** @type {const} */ (['running', 'completed', 'fai
  * @property {number} cacheReadTokens
  * @property {number} cacheWriteTokens
  * @property {number|null} providerTotal provider-reported totalTokens, null when unreported
- * @property {number} computedTotal input+output+cacheRead+cacheWrite
+ * @property {number} computedTotal four-bucket sum, falling back to a total-only report
  * @property {number|null} firstTokenMs step start → first output token; null unknown
  * @property {number|null} decodeMs     first token → assembled message (completed only); null else
- * @property {boolean} estimated   M1: always false (provider usage or zeros only)
+ * @property {boolean} estimated   false for provider usage
  */
+
+function numOrNull(value) {
+  return Number.isFinite(value) && value >= 0 ? Math.round(value) : null
+}
+
+function num(value) {
+  return numOrNull(value) ?? 0
+}
+
+function counter(value) {
+  return typeof value === 'string' && value.trim() !== '' ? numOrNull(Number(value)) : numOrNull(value)
+}
+
+/**
+ * DSH TokenUsage uses three disjoint prompt counters. Some archived adapters
+ * retain raw counters: an aggregate prompt includes hits, Anthropic input
+ * excludes cache reads/writes, and reasoning is already included in output.
+ * Never fabricate an input/output split for a total-only report.
+ */
+export function usageOf(value) {
+  const u = value?.usage ?? value ?? {}
+  const inputDetails = u.input_tokens_details ?? u.prompt_tokens_details
+  const cacheReadTokens = counter(u.cacheReadTokens ?? u.cache_read_input_tokens
+    ?? u.prompt_cache_hit_tokens ?? inputDetails?.cached_tokens) ?? 0
+  const cacheWriteTokens = counter(u.cacheWriteTokens ?? u.cache_creation_input_tokens) ?? 0
+  const prompt = counter(u.prompt_tokens ?? (inputDetails ? u.input_tokens : undefined))
+  const inputTokens = counter(u.inputTokens ?? u.prompt_cache_miss_tokens)
+    ?? (prompt === null ? counter(u.input_tokens) ?? 0 : Math.max(0, prompt - cacheReadTokens - cacheWriteTokens))
+  const outputTokens = counter(u.outputTokens ?? u.output_tokens ?? u.completion_tokens) ?? 0
+  const reasoningTokens = counter(u.reasoningTokens ?? u.reasoning_tokens
+    ?? u.output_tokens_details?.reasoning_tokens ?? u.completion_tokens_details?.reasoning_tokens) ?? 0
+  const providerTotal = counter(u.totalTokens ?? u.total_tokens ?? u.providerTotal)
+  const computedTotal = inputTokens + outputTokens + cacheReadTokens + cacheWriteTokens || providerTotal || 0
+  return { inputTokens, outputTokens, reasoningTokens, cacheReadTokens, cacheWriteTokens, providerTotal, computedTotal }
+}
+
+function calendarKeys(fact, time) {
+  if (typeof fact.day === 'string' && fact.day && typeof fact.hour === 'string' && fact.hour) {
+    return { day: fact.day, hour: fact.hour }
+  }
+  const date = new Date(time)
+  const key = formatDay(date)
+  const day = typeof fact.day === 'string' && fact.day ? fact.day : key
+  const hour = typeof fact.hour === 'string' && fact.hour ? fact.hour : `${key}T${String(date.getHours()).padStart(2, '0')}`
+  return { day, hour }
+}
 
 /**
  * Normalize a partial fact into a complete RequestFact (defaults, day/hour
@@ -120,8 +161,6 @@ export const TOOL_STATUSES = /** @type {const} */ (['running', 'completed', 'fai
  * @returns {RequestFact}
  */
 export function normalizeRequestFact(f) {
-  const num = (v) => (typeof v === 'number' && Number.isFinite(v) && v > 0 ? Math.round(v) : 0)
-  const numOrNull = (v) => (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? Math.round(v) : null)
   const time = typeof f.time === 'number' && Number.isFinite(f.time) ? Math.round(f.time) : Date.now()
   const input = num(f.inputTokens)
   const output = num(f.outputTokens)
@@ -139,8 +178,7 @@ export function normalizeRequestFact(f) {
     attempt: num(f.attempt),
     time,
     finishedAt: numOrNull(f.finishedAt),
-    day: typeof f.day === 'string' && f.day !== '' ? f.day : dayKey(time),
-    hour: typeof f.hour === 'string' && f.hour !== '' ? f.hour : hourKey(time),
+    ...calendarKeys(f, time),
     provider: typeof f.provider === 'string' ? f.provider : '',
     model: typeof f.model === 'string' ? f.model : '',
     effort: typeof f.effort === 'string' ? f.effort : '',
@@ -151,7 +189,7 @@ export function normalizeRequestFact(f) {
     cacheReadTokens: cacheRead,
     cacheWriteTokens: cacheWrite,
     providerTotal: numOrNull(f.providerTotal),
-    computedTotal: input + output + cacheRead + cacheWrite,
+    computedTotal: input + output + cacheRead + cacheWrite || num(f.providerTotal),
     firstTokenMs: numOrNull(f.firstTokenMs),
     decodeMs: numOrNull(f.decodeMs),
     estimated: f.estimated === true,
@@ -182,8 +220,6 @@ export function normalizeRequestFact(f) {
 /** @param {Partial<ToolCallFact> & {id: string, sessionId: string, name: string}} f
  *  @returns {ToolCallFact} */
 export function normalizeToolFact(f) {
-  const num = (v) => (typeof v === 'number' && Number.isFinite(v) && v > 0 ? Math.round(v) : 0)
-  const numOrNull = (v) => (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? Math.round(v) : null)
   const time = typeof f.time === 'number' && Number.isFinite(f.time) ? Math.round(f.time) : Date.now()
   const status = TOOL_STATUSES.includes(/** @type {ToolStatus} */ (f.status)) ? /** @type {ToolStatus} */ (f.status) : 'running'
   const finishedAt = numOrNull(f.finishedAt)
@@ -200,8 +236,7 @@ export function normalizeToolFact(f) {
     name: typeof f.name === 'string' && f.name !== '' ? f.name : '(unknown)',
     time,
     finishedAt,
-    day: typeof f.day === 'string' && f.day !== '' ? f.day : dayKey(time),
-    hour: typeof f.hour === 'string' && f.hour !== '' ? f.hour : hourKey(time),
+    ...calendarKeys(f, time),
     status,
     durationMs: numOrNull(f.durationMs ?? (finishedAt !== null ? finishedAt - time : null)),
   }
@@ -333,6 +368,7 @@ export function emptyDayToolRollup(day, tool) {
  * @property {number} turns
  * @property {number} toolCalls
  * @property {number} lastSeen
+ * @property {string} [revision]   opaque host revision of the reconciled log
  * @property {number} lastSeq      high-water of ACCOUNTED events (seq) for
  *                                  this session; -1 = none yet. Additive field:
  *                                  old rows default to -1. The collector
@@ -345,20 +381,14 @@ export function emptyDayToolRollup(day, tool) {
 export function emptySessionIndexRow(id) {
   return {
     id, parentId: null, kind: 'main', name: '', firstDay: '', lastDay: '',
-    tokens: 0, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0,
+    tokens: 0, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, reasoningTokens: 0,
     requests: 0, failures: 0, turns: 0, toolCalls: 0, lastSeen: 0, lastSeq: -1,
   }
 }
 
 /**
- * Domain global (singleton): the backfill cursor. Semantics mirror
- * dsh-token-total's usageHistoryDomain global:
- * - backfilledSessions: session ids fully replayed by a backfill pass.
- * - liveFirstSeq: per live session, the EXCLUSIVE end of the backfill-owned
- *   prefix — [0, value) replays from the log, [value, ∞) is live-owned.
- *   Written when the live listener first observes a session (its first
- *   event's seq, -1 when unknown → replay nothing) and by /reset (wipe-time
- *   log length).
+ * Persistent scan cursor. Each activation owns its live boundary. Older
+ * liveFirstSeq values are a fallback when the host has no readable length.
  * @typedef {Object} LedgerCursor
  * @property {string[]} backfilledSessions
  * @property {Record<string, number>} liveFirstSeq
@@ -367,12 +397,8 @@ export function emptySessionIndexRow(id) {
 // ── store face (db/ implements, routes/ consumes) ─────────────────────────
 
 /**
- * The LedgerStore public surface. Every method is safe on a degraded store
- * (KV-only): detail reads return `{ degraded: true, …empty }`, writes still
- * land in the KV rollups. Write methods never throw — recording is
- * observational and must never break a turn; failures are counted and
- * surfaced via `status().recordFailures`.
- *
+ * Fact recording is asynchronous and reports failures through status().
+ * Queries can fail during recovery. A failed reset rejects its caller.
  * @typedef {Object} LedgerStore
  * @property {() => Promise<void>} ready      resolves after backend probe + domain open settle
  * @property {(fact: RequestFact) => void} recordRequest   upsert + rollup delta, fire-and-forget
@@ -380,17 +406,21 @@ export function emptySessionIndexRow(id) {
  * @property {(marker: TurnMarker) => void} recordTurn     rollup-only, fire-and-forget
  * @property {(meta: {id: string, parentId: string|null, kind: SessionKind, name?: string}) => void} recordSessionMeta
  * @property {() => LedgerStatus} status
+ * @property {() => Promise<void>} flush
+ * @property {() => Promise<void>} dispose
+ * @property {() => number} revision
  * @property {() => Promise<SummaryResponse>} summary
  * @property {(q: {from?: string, to?: string, group?: 'model'|'kind'|'tool', granularity?: 'day'|'hour'}) => Promise<DailyResponse>} daily
  * @property {(q: {weeks?: number}) => Promise<HeatmapResponse>} heatmap
- * @property {(q: {limit?: number, offset?: number, q?: string}) => Promise<SessionsResponse>} sessions
- * @property {(id: string) => Promise<SessionDetailResponse>} sessionDetail
+ * @property {(q: {limit?: number, offset?: number, q?: string, sort?: 'recent'|'tokens'}) => Promise<SessionsResponse>} sessions
+ * @property {(id: string, options?: {compact?: boolean}) => Promise<SessionDetailResponse>} sessionDetail
  * @property {(q: {from?: string, to?: string}) => Promise<ToolsResponse>} tools
- * @property {(boundaries: Map<string, number>) => Promise<void>} reset  wipe all rows + cursor at live watermarks
+ * @property {(boundaries: Map<string, number>|(() => Map<string, number>)) => Promise<void>} reset  wipe all rows + cursor at live watermarks
  * @property {() => Promise<Map<string, number>>} liveSequences  current liveFirstSeq map (for /reset)
  * @property {(id: string, seq: number) => Promise<void>} markLiveSequence   live listener's first-observation boundary
  * @property {(id: string) => Promise<number|null>} sessionHighSeq  a session row's lastSeq high-water (null = no row yet)
- * @property {(id: string, seq: number) => Promise<void>} markSessionSeq  advance a session row's lastSeq (existing rows only)
+ * @property {(id: string) => Promise<string|undefined>} sessionRevision  last fully reconciled storage revision
+ * @property {(id: string, seq: number, revision?: string) => Promise<void>} markSessionSeq  advance a session row's lastSeq (existing rows only)
  * @property {() => Promise<{cursor: LedgerCursor}>} cursorState  backfill reads this before scanning
  * @property {(ids: string[]) => Promise<void>} markBackfilled   sessions a backfill pass fully replayed
  * @property {() => Promise<void>} prune      drop SQLite rows older than retentionDays (idempotent)
@@ -466,6 +496,9 @@ export function emptySessionIndexRow(id) {
 
 /**
  * @typedef {Object} SessionDetailResponse
+ * @property {boolean} sqliteOk
+ * @property {boolean} kvOk
+ * @property {boolean} [partial]          incomplete log analysis
  * @property {string} id
  * @property {SessionIndexRow|null} index    permanent rollup row (null if never recorded)
  * @property {{tokens: number, inputTokens: number, outputTokens: number, cacheReadTokens: number,
@@ -479,9 +512,9 @@ export function emptySessionIndexRow(id) {
  *             avgFirstTokenMs: number|null, tokensPerSecond: number|null}[]} children
  *            KV-sourced descendant rows (BFS below the requested session,
  *            excluding the root itself; [] when none). `tokens` is the
- *            four-bucket sum, same 口径 as `totals`. Available even when
+ *            provider total, as in `totals`. Available even when
  *            degraded (KV is its only source). The two rate columns come from
- *            the log-replay assembler (completed-only 口径); null when the
+ *            the log-replay assembler (completed requests only); null when the
  *            child's log is unreadable or reports no rate.
  * @property {number|null} avgFirstTokenMs   over completed records in the detail window
  * @property {number|null} tokensPerSecond
@@ -545,6 +578,11 @@ export function emptySessionIndexRow(id) {
 
 /**
  * @typedef {Object} LedgerStatus
+ * @property {string} [version]           installed bundle version returned by the API
+ * @property {boolean} sqliteOk
+ * @property {boolean} kvOk
+ * @property {number} anchorRows
+ * @property {string[]} recentFailures
  * @property {'sqlite'|'kv'} backend
  * @property {boolean} degraded
  * @property {string|null} backendError   probe/open failure reason, sanitized
@@ -559,11 +597,11 @@ export function emptySessionIndexRow(id) {
  *             lastSessionId?: string, error?: string}} backfill
  */
 
-// ── token estimator (shared; M1 uses it only where provider numbers lack) ──
+// ── token estimator for composition breakdowns ──
 
 /** ASCII-ish characters per token (the host estimator's ratio). */
 export const ASCII_CHARS_PER_TOKEN = 4
-/** Wide (CJK, kana, hangul) characters per token: these bill ~1 token/char. */
+/** Estimated wide characters per token. */
 export const WIDE_CHARS_PER_TOKEN = 1.5
 /** A supplementary-plane emoji is worth a few wide characters. */
 export const EMOJI_TOKEN_EQUIVALENT = 3
@@ -573,8 +611,9 @@ export function estimateTokens(text) {
   if (typeof text !== 'string' || text === '') return 0
   let ascii = 0
   let wide = 0
-  for (const ch of text) {
-    const code = ch.codePointAt(0) ?? 0
+  for (let i = 0; i < text.length; i++) {
+    const code = text.codePointAt(i)
+    if (code > 0xffff) i++
     if (code >= 0x1f000 && code <= 0x1faff) wide += EMOJI_TOKEN_EQUIVALENT
     else if (code < 0x2e80) ascii++
     else wide++

@@ -1,112 +1,38 @@
-# dsh-usage-ledger
+# dsh-usage-ledger 0.2.0
 
-Request-level token usage ledger for DeepSeek Harness.
+DeepSeek Harness 用量统计插件。侧栏展示全局用量，会话中的「用量」页展示本会话和子代理的消耗。按请求采集，不上传会话内容。
 
-- **Fact store**: every provider call lands as one row (tokens, first-token
-  wait, decode speed, status) in a local SQLite database with a 30-day
-  rolling prune; permanent per-day rollups (day × model / kind / tool, plus a
-  session index) live in a storage domain.
-- **Global panel**: a Usage ledger row in the sidebar opens lifetime summary
-  cards, a 52-week heatmap, daily per-model curves, and model/tool
-  distribution.
-- **Session view**: each session page gains a Usage tab (`conversation.view`
-  slot) with that session's own breakdown — six metric cards (requests with
-  failure count and rate, total / input / output tokens, cache hit rate,
-  decode speed with average first-token wait), a sub-session table of
-  descendant sessions with their answer rates (KV-sourced, available even
-  degraded; the rate columns count completed records only), a per-model
-  table with the four token buckets, tool chips, and a live header with
-  2-second polling and a manual refresh. Two live cards are rebuilt on
-  demand from the session logs: the *current context* card estimates — by
-  character classes — what the next request would carry across 7 buckets
-  (system prompt, user, skill, tool results, tool definitions, injected,
-  assistant; shadowed events dropped, compaction summaries standing in as
-  injected), headline the provider-exact billed prompt and context-window
-  occupancy on a progress bar; the *token stats* card splits what every
-  request paid for across 8 buckets (the 7 plus output — each request pays
-  for the whole replayed message list), with the exact billed total in the
-  donut's center and the cache-hit rate as a badge. Bucket numbers are
-  estimates (marked ≈); billed values come from provider usage and are
-  exact. A scope line notes the numbers cover this session and all
-  subagents, accumulated from the historical logs. Aligned with
-  token-total's panel except for its request-records section — kept absent
-  by design.
+[中文使用说明](docs/DETAIL.zh.md) · [English guide](docs/DETAIL.md)
 
-All data is derived from session logs; recording is observational and never
-interferes with turns. Do not enable together with `dsh-token-total`: both
-plugins register a Usage tab on session pages, so running both crowds the
-same tab bar and duplicates the numbers.
+## 安装与更新
 
-## Backfill semantics (disable / reinstall / upgrade)
+需要支持插件包的 DSH，Node.js 22.19 或更新版本。宿主提供 React、会话服务和存储域。插件没有额外运行时依赖。
 
-- **Deferred live sessions**: a session that is open (window still alive) when
-  backfill reaches it and has no recorded live boundary is DEFERRED — left out
-  of the cursor and fully replayed by a later pass once it is closed. Its
-  status is surfaced in `/status` → `backfill.deferredSessions`.
-- **Off-window gap catch-up**: events persisted while the plugin was disabled,
-  uninstalled or mid-upgrade are detected on the next activation (the live
-  pass's first observation of the session vs the session row's `lastSeq`
-  high-water) and replayed from the log. Facts are idempotent upserts, so a
-  stale high-water can only re-replay, never double-count tokens.
-- **Startup reconciliation sweep**: after the main historical scan, every
-  cursor-marked session that is no longer live is reconciled against its
-  session row's `lastSeq` high-water. No row at all (legacy zero-mark
-  victims) → the whole log is replayed from seq 0; row below the log's max
-  seq (a session that kept persisting events while the plugin was fully
-  off, then closed) → the open tail above the high-water is replayed;
-  otherwise the session is already accounted for and costs one read-only
-  log pass. Live and deferred sessions are never touched — the live pass
-  owns them. The sweep is reported in `/status` → `backfill.sweep`
-  (`{checked, replayed}`); `/usage-ledger/api/reset` (wipe + full rescan)
-  remains available as a manual escape hatch.
-- **Inherited prefix replay**: a replay unconditionally skips the prefix
-  below the host-reported `inheritedEventCount` cut. The host guarantees that
-  cut is greater than zero exactly for seeded sessions — including UI-forked
-  children whose header carries no parent session — while unseeded sessions
-  always report 0, so for them the skip is a no-op and their whole log (the
-  complete canonical history) is replayed. A seeded child's skipped prefix is
-  owned by its parent's own pass (an observed seeded child overlapped its
-  parent's log by ~6.3M tokens), so skipping it is what prevents
-  cross-session double counting.
-- **Degraded (KV-only) mode limitation**: when the SQLite detail backend
-  fails to open, the plugin degrades to pure-KV operation and the delta base
-  falls back to an in-process recent-facts map (capped at 10000 with FIFO
-  eviction, and pruned together with the 30-day retention window). In that
-  degraded mode, replaying a fact older than the retention window can still
-  double-accumulate KV counts — the same class of defect as the SQLite-mode
-  double-count fixed in 0.1.3. In normal mode the permanent delta anchors
-  (request / tool / turn) survive prune and cover every replay path; for
-  degraded mode, restore the SQLite backend (remount / restart) and run
-  `POST /usage-ledger/api/reset` to rebuild a calibrated state.
-- **Replay idempotence across the prune window (0.1.3)**: the KV rollup
-  delta base is a set of *permanent anchor rows* (`request_anchor` /
-  `tool_anchor` / `turn_anchor`) in the SQLite database, not the 30-day
-  detail rows. A prune deletes detail rows; anchors survive it, and only
-  `/reset` clears them (it wipes the KV side too, so the pairing holds).
-  Consequence: replaying any already-counted fact computes a delta of zero
-  even when its detail row has been pruned — before 0.1.3 the delta base was
-  the prunable detail row, so a post-prune replay of an old fact saw
-  `old = null` and blindly re-added its tokens to the permanent rollups
-  (release acceptance observed six days at exactly 2×, only days older than
-  the 30-day cutoff). Turn markers dedupe on `(session, seq)` for the same
-  reason. The sweep × prune interaction is therefore safe in both
-  directions: a caught-up session costs one read-only pass, and a behind or
-  stale-marked session's full re-replay is strictly idempotent. Facts whose
-  detail was pruned before 0.1.3 have no anchor; they are protected by the
-  `lastSeq` high-water marks instead, and `/reset` re-derives everything.
-  Since 0.1.5 the live-session boundary watermarks for `/reset` are sampled
-  inside the store's serial-queue reset job — at job time, immediately
-  before the wipe — closing the sub-second sampling-to-wipe window in which
-  a live-observed event could be wiped, yet skipped by the rescan
-  (seq ≥ boundary) and never re-observed by the live chain.
+桌面版请用 DSH Desktop 提供的命令行入口。先完全退出已初始化的桌面应用，在发布包所在目录运行以下命令。完成后重新打开应用，在插件管理器中确认「使用统计」已启用。
 
-## Configuration
+```powershell
+dsh plugin --profile desktop add ./dsh-usage-ledger-0.2.0.tgz
+```
 
-Edit the `usage-ledger` row's `config` in `cordis.patch.yml`:
+独立安装的通用 CLI 可能不允许管理 `desktop` 配置。使用其他配置时将 `desktop` 换成目标配置名。
+
+如果当前配置已用 `link:` 或 Junction 指向源码，更新该目录并重启宿主即可。请避免把同一插件重复注册到同一配置。升级保留已有统计，无需手动重建。
+
+## Installation
+
+Use a DSH build with bundle support and Node.js 22.19 or later. DSH supplies React and the session and storage services. There are no additional runtime dependencies.
+
+For an initialized desktop profile, quit Desktop and use the CLI supplied by Desktop to run the command above from the archive directory. Reopen Desktop and enable **Usage statistics**. A standalone CLI may reserve the desktop profile. For other profiles, substitute the appropriate profile name. For a linked checkout, update its files and restart the host. Keep only one active registration per profile. Upgrading from 0.1.x preserves existing totals.
+
+## Settings
+
+Set these keys under `config` on the `usage-ledger` entry in the active profile. Re-enable the plugin after editing.
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `retentionDays` | 30 | SQLite detail retention |
-| `heatmapWeeks` | 52 | Default heatmap span |
-| `backfillConcurrency` | 4 | Historical scan parallelism |
-| `factsDbPath` | `""` | Override the SQLite file location |
+| `retentionDays` | 30 | Local calendar days of SQLite detail, including today, 1–3650 |
+| `heatmapWeeks` | 52 | Heatmap span in weeks, 4–260 |
+| `backfillConcurrency` | 4 | Concurrent log readers, 1–16 |
+| `factsDbPath` | empty | Optional SQLite path, defaulting to `storages/usage-ledger-facts.db` under DSH home |
+
+To build the archive from source, run `npm pack --pack-destination ..` in the package directory. The explicit file list in `package.json` defines the release contents.

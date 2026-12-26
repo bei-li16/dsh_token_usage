@@ -1,18 +1,6 @@
-// dsh-usage-ledger/src/db/sqlite.js — node:sqlite 明细后端。
-//
-// 设计：会话日志是唯一事实源，本模块只是它的 30 天滚动派生平表（request /
-// tool_call 各一），供 hour 粒度与 sessionDetail 明细查询；日级以上的长期
-// 聚合永远走 KV rollup（见 kv.js）。request_anchor / tool_anchor / turn_anchor
-// 是不随 prune 删除的永久 delta 锚——KV rollup 的 upsert delta 基准不得依赖
-// 可被 prune 清空的明细行（2026-11-17 双计事故，见 store.js 设计注）。
-// 选择同步的 DatabaseSync 是因为宿主
-// Electron 内嵌 node v24 已实测可用，且 store.js 的写入路径本身由内部串行
-// 队列驱动——同步 prepared statement 在队列单线程语义下没有并发问题，
-// 也省去一层异步适配。打开失败（无 node:sqlite、路径不可写、DDL 失败）由
-// 调用方捕获并降级为纯 KV 模式，本模块自身不吞错误（探测期 fail-fast），
-// 但打开之后的所有方法都假定 store 已串行化调用。
-
-import { DatabaseSync } from 'node:sqlite'
+// Rolling SQLite detail and permanent upsert anchors. SQLite is optional even
+// at module load time: some Electron builds omit the node:sqlite builtin.
+import { createRequire } from 'node:module'
 import { mkdirSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 
@@ -25,6 +13,12 @@ export function resolveFactsDbPath(configured) {
 }
 
 const DDL = `
+-- Only populated while the host KV domain cannot open. Detail remains
+-- queryable and the last unacknowledged fact per id survives a restart.
+CREATE TABLE IF NOT EXISTS pending_rollup (
+  identity TEXT PRIMARY KEY,
+  payload TEXT NOT NULL
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS request (
   id TEXT PRIMARY KEY,
   session_id TEXT NOT NULL,
@@ -54,7 +48,7 @@ CREATE TABLE IF NOT EXISTS request (
 );
 CREATE INDEX IF NOT EXISTS idx_request_day ON request(day);
 CREATE INDEX IF NOT EXISTS idx_request_session_time ON request(session_id, time);
-CREATE INDEX IF NOT EXISTS idx_request_day_model ON request(day, model);
+DROP INDEX IF EXISTS idx_request_day_model;
 
 CREATE TABLE IF NOT EXISTS tool_call (
   id TEXT PRIMARY KEY,
@@ -74,13 +68,7 @@ CREATE TABLE IF NOT EXISTS tool_call (
 CREATE INDEX IF NOT EXISTS idx_tool_call_day ON tool_call(day);
 CREATE INDEX IF NOT EXISTS idx_tool_call_session_time ON tool_call(session_id, time);
 
--- Delta anchors (2026-11-17 double-count fix): the KV rollup delta base must
--- NOT depend on the prunable detail rows. These permanent minimal tables hold
--- exactly the columns requestContrib/toolContrib read, so a replay of an
--- already-counted fact computes delta = 0 even after its detail row was pruned
--- (observed incident: a post-reset sweep re-replayed old-day facts whose
--- detail rows a prune had deleted → old = null → blind +add → ~2× on 6 days).
--- pruneOlderThan NEVER deletes them; clearAll (reset) does.
+-- Pruning must never delete the delta base for a previously applied rollup.
 CREATE TABLE IF NOT EXISTS request_anchor (
   id TEXT PRIMARY KEY,
   session_id TEXT NOT NULL,
@@ -126,16 +114,40 @@ export const FAILURE_STATUSES = new Set(['failed'])
 /** @param {string} path SQLite 文件路径；打开/DDL 失败直接 throw（由 store 降级）。 */
 export function openFactsBackend(path) {
   mkdirSync(dirname(path), { recursive: true })
+  const { DatabaseSync } = createRequire(import.meta.url)('node:sqlite')
   const db = new DatabaseSync(path)
-  db.exec('PRAGMA journal_mode=WAL')
-  db.exec('PRAGMA busy_timeout=5000')
-  db.exec(DDL)
+  try {
+    db.exec('PRAGMA busy_timeout=250')
+    db.exec('PRAGMA journal_mode=WAL')
+    db.exec('PRAGMA journal_size_limit=4194304')
+    return prepareBackend(db, path)
+  } catch (error) {
+    db.close()
+    throw error
+  }
+}
 
-  // Anchor migration (0.1.2 → 0.1.3): seed anchors from surviving detail rows —
-  // an upgraded install must keep its delta base for everything still inside
-  // the retention window. INSERT OR IGNORE: existing anchors always win. This
-  // runs on every open; on an already-migrated DB it is a no-op scan.
-  db.exec(`
+function prepareBackend(db, path) {
+  function transaction(work) {
+    db.exec('BEGIN IMMEDIATE')
+    try {
+      work()
+      db.exec('COMMIT')
+    } catch (error) {
+      if (db.isTransaction !== false) db.exec('ROLLBACK')
+      throw error
+    }
+  }
+
+  transaction(() => {
+    db.exec(DDL)
+    // Legacy installations can have detail rows but no anchors. All new
+    // detail / anchor pairs commit together. Avoid full scans on normal open.
+    const needsSeed = db.prepare(`
+      SELECT (EXISTS(SELECT 1 FROM request) AND NOT EXISTS(SELECT 1 FROM request_anchor))
+          OR (EXISTS(SELECT 1 FROM tool_call) AND NOT EXISTS(SELECT 1 FROM tool_anchor)) AS yes
+    `).get().yes
+    if (needsSeed && !db.prepare('SELECT 1 FROM pending_rollup LIMIT 1').get()) db.exec(`
     INSERT OR IGNORE INTO request_anchor (id, session_id, parent_id, kind, day, time,
       provider, model, status, input_tokens, output_tokens, reasoning_tokens,
       cache_read_tokens, cache_write_tokens, computed_total, first_token_ms, decode_ms)
@@ -147,7 +159,8 @@ export function openFactsBackend(path) {
       name, status, duration_ms)
     SELECT id, session_id, parent_id, kind, day, time, name, status, duration_ms
     FROM tool_call;
-  `)
+    `)
+  })
 
   const upsertRequestStmt = db.prepare(`
     INSERT INTO request (id, session_id, parent_id, kind, turn, step, attempt, time, finished_at,
@@ -217,6 +230,8 @@ export function openFactsBackend(path) {
   const addTurnAnchorStmt = db.prepare('INSERT OR IGNORE INTO turn_anchor (session_id, seq) VALUES (?, ?)')
   const pruneRequestStmt = db.prepare('DELETE FROM request WHERE day < ?')
   const pruneToolStmt = db.prepare('DELETE FROM tool_call WHERE day < ?')
+  const expireRequest = db.prepare('DELETE FROM request WHERE id = ?')
+  const expireTool = db.prepare('DELETE FROM tool_call WHERE id = ?')
   const countRequestStmt = db.prepare('SELECT COUNT(*) AS n FROM request')
   const countToolStmt = db.prepare('SELECT COUNT(*) AS n FROM tool_call')
   const countAnchorStmt = db.prepare('SELECT (SELECT COUNT(*) FROM request_anchor) + (SELECT COUNT(*) FROM tool_anchor) AS n')
@@ -249,7 +264,61 @@ export function openFactsBackend(path) {
     FROM tool_call WHERE day >= ? AND day <= ? GROUP BY hour, name
   `)
 
+  // json_each keeps a fixed prepared statement for any subtree size, including
+  // trees larger than SQLite's maximum number of host parameters.
+  const members = 'SELECT value FROM json_each(?)'
+  const sessionRecords = db.prepare(`
+    SELECT * FROM request WHERE session_id IN (${members})
+    ORDER BY time DESC, id DESC LIMIT ?
+  `)
+  const sessionTools = db.prepare(`
+    SELECT name, COUNT(*) AS calls, SUM(status = 'failed') AS failures
+    FROM tool_call WHERE session_id IN (${members}) GROUP BY name ORDER BY calls DESC, name ASC
+  `)
+  const sessionModels = db.prepare(`
+    SELECT provider, model, COUNT(*) AS requests, SUM(status = 'failed') AS failures,
+      SUM(computed_total) AS tokens, SUM(input_tokens) AS inputTokens,
+      SUM(output_tokens) AS outputTokens, SUM(cache_read_tokens) AS cacheReadTokens,
+      SUM(cache_write_tokens) AS cacheWriteTokens,
+      SUM(first_token_ms) FILTER (WHERE status='completed') AS waitMs,
+      COUNT(first_token_ms) FILTER (WHERE status='completed') AS waits,
+      SUM(decode_ms) FILTER (WHERE status='completed' AND decode_ms > 0) AS decodeMs,
+      SUM(output_tokens) FILTER (WHERE status='completed' AND decode_ms > 0) AS decodeTokens
+    FROM request WHERE session_id IN (${members}) GROUP BY provider, model
+  `)
+  const pending = db.prepare('SELECT * FROM pending_rollup LIMIT ?')
+  const stage = db.prepare('INSERT OR REPLACE INTO pending_rollup VALUES (?, ?)')
+  const applied = db.prepare('DELETE FROM pending_rollup WHERE identity = ?')
   const backend = {
+    stageRollups(items) {
+      transaction(() => {
+        for (const [id, [type, f]] of items) {
+          if (type === 'request') backend.upsertRequest(f)
+          if (type === 'tool') backend.upsertTool(f)
+          stage.run(id, JSON.stringify([type, f]))
+        }
+      })
+    },
+    pendingRollups(limit) {
+      return new Map(pending.all(limit).map(row => [row.identity, JSON.parse(row.payload)]))
+    },
+    acknowledgeRollups(items) {
+      transaction(() => {
+        for (const id of items.keys()) applied.run(id)
+      })
+    },
+    transaction,
+    *anchors() {
+      for (const row of db.prepare('SELECT * FROM request_anchor ORDER BY id').iterate()) {
+        yield ['request', rowToRequestFact(row)]
+      }
+      for (const row of db.prepare('SELECT * FROM tool_anchor ORDER BY id').iterate()) {
+        yield ['tool', rowToToolFact(row)]
+      }
+      for (const row of db.prepare('SELECT * FROM turn_anchor ORDER BY session_id, seq').iterate()) {
+        yield ['turn', { sessionId: row.session_id, seq: row.seq }]
+      }
+    },
     path,
     /** @returns {object|undefined} 驼峰映射后的 request 行（delta 基准/详情共用）。 */
     getRequest(id) {
@@ -304,22 +373,26 @@ export function openFactsBackend(path) {
     addTurnAnchor(sessionId, seq) {
       addTurnAnchorStmt.run(sessionId, seq)
     },
-    /** 删除 cutoffDay（不含）之前的明细；返回各表删除行数。
-     *  Delta anchors (request_anchor/tool_anchor/turn_anchor) are NEVER
-     *  deleted here — they are the permanent KV delta base (2026-11-17 fix). */
+    expireRequest: id => expireRequest.run(id),
+    expireTool: id => expireTool.run(id),
     pruneOlderThan(cutoffDay) {
-      const requests = Number(pruneRequestStmt.run(cutoffDay).changes)
-      const tools = Number(pruneToolStmt.run(cutoffDay).changes)
-      return { requests, tools }
+      let changed = false
+      transaction(() => {
+        const requests = pruneRequestStmt.run(cutoffDay).changes
+        const tools = pruneToolStmt.run(cutoffDay).changes
+        changed = Boolean(requests || tools)
+      })
+      return changed
     },
     clearAll() {
-      db.exec('DELETE FROM request')
-      db.exec('DELETE FROM tool_call')
-      // reset = full rebuild: anchors go too, or the post-reset rescan would
-      // compute delta-0 against anchors of facts whose KV rows were wiped.
-      db.exec('DELETE FROM request_anchor')
-      db.exec('DELETE FROM tool_anchor')
-      db.exec('DELETE FROM turn_anchor')
+      transaction(() => db.exec(`
+        DELETE FROM pending_rollup;
+        DELETE FROM request;
+        DELETE FROM tool_call;
+        DELETE FROM request_anchor;
+        DELETE FROM tool_anchor;
+        DELETE FROM turn_anchor;
+      `))
     },
     rowCounts() {
       return {
@@ -329,52 +402,18 @@ export function openFactsBackend(path) {
       }
     },
     /** hour 粒度三视角聚合（from/to 为闭区间 day key）。 */
-    hourly(from, to) {
-      return {
-        base: hourBaseStmt.all(from, to),
-        byModel: hourModelStmt.all(from, to),
-        byKind: hourKindStmt.all(from, to),
-        byTool: hourToolStmt.all(from, to),
-      }
+    hourly(from, to, group) {
+      const query = group === 'model' ? hourModelStmt : group === 'kind' ? hourKindStmt : hourToolStmt
+      return { base: hourBaseStmt.all(from, to), grouped: query.all(from, to) }
     },
-    /** 会话（含子孙）明细，新的在前，cap limit。 */
-    sessionRecords(sessionIds, limit = 500) {
-      if (sessionIds.length === 0) return []
-      const marks = sessionIds.map(() => '?').join(',')
-      const stmt = db.prepare(
-        `SELECT * FROM request WHERE session_id IN (${marks}) ORDER BY time DESC, id DESC LIMIT ?`,
-      )
-      return stmt.all(...sessionIds, limit).map(rowToRequestFact)
+    sessionRecords(ids, limit) {
+      return sessionRecords.all(ids, limit).map(rowToRequestFact)
     },
-    sessionToolAgg(sessionIds) {
-      if (sessionIds.length === 0) return []
-      const marks = sessionIds.map(() => '?').join(',')
-      const stmt = db.prepare(`
-        SELECT name, COUNT(*) AS calls,
-          SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) AS failures
-        FROM tool_call WHERE session_id IN (${marks}) GROUP BY name ORDER BY calls DESC, name ASC
-      `)
-      return stmt.all(...sessionIds)
+    sessionToolAgg(ids) {
+      return sessionTools.all(ids)
     },
-    /** 会话（含子孙）按 (provider, model) 无上限聚合——sessionDetail 的 byModel
-     *  四桶来源。刻意不走 500 上限的 records 切片：面板的分桶明细不受明细窗口
-     *  cap 截断（v7，2026-11-17）。行形状：
-     *  {provider, model, requests, failures, tokens, inputTokens, outputTokens,
-     *   cacheReadTokens, cacheWriteTokens}（tokens = computed_total 之和）。 */
-    sessionModelAgg(sessionIds) {
-      if (sessionIds.length === 0) return []
-      const marks = sessionIds.map(() => '?').join(',')
-      const stmt = db.prepare(`
-        SELECT provider, model, COUNT(*) AS requests,
-          SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) AS failures,
-          SUM(computed_total) AS tokens,
-          SUM(input_tokens) AS inputTokens,
-          SUM(output_tokens) AS outputTokens,
-          SUM(cache_read_tokens) AS cacheReadTokens,
-          SUM(cache_write_tokens) AS cacheWriteTokens
-        FROM request WHERE session_id IN (${marks}) GROUP BY provider, model
-      `)
-      return stmt.all(...sessionIds)
+    sessionModelAgg(ids) {
+      return sessionModels.all(ids)
     },
     close() {
       try { db.close() } catch { /* 重复 close 无害 */ }
